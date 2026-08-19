@@ -8,10 +8,10 @@ DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive/Fooocus"
 
 MODELS = {
     # Checkpoints
-    "RealVisXL_V5.0.safetensors": {
-        "url": "https://huggingface.co/SG161222/RealVisXL_V5.0/resolve/main/RealVisXL_V5.0.safetensors",
+    "RealVisXL_V5.0_fp16.safetensors": {
+        "url": "https://huggingface.co/SG161222/RealVisXL_V5.0/resolve/main/RealVisXL_V5.0_fp16.safetensors",
         "subdir": "models/checkpoints",
-        "description": "Super Realistic Photography (RealVisXL V5.0)"
+        "description": "Super Realistic Photography (RealVisXL V5.0 fp16)"
     },
     "juggernautXL_v8Rundiffusion.safetensors": {
         "url": "https://huggingface.co/lllyasviel/fav_models/resolve/main/fav/juggernautXL_v8Rundiffusion.safetensors",
@@ -83,18 +83,26 @@ def download_file(url: str, target_path: str, desc: str = ""):
     print(f"Downloading: {desc or filename} ...")
     print(f"   Target: {target_path}")
 
-    # Use aria2c if available for maximum speed, otherwise torch.hub
+    # Use aria2c if available with headers and follow redirect
     if shutil.which("aria2c"):
         cmd = [
-            "aria2c", "--console-log-level=error", "-c", "-x", "16", "-s", "16", "-k", "1M",
-            "-d", os.path.dirname(target_path), "-o", filename, url
+            "aria2c",
+            "--console-log-level=error",
+            "--summary-interval=0",
+            "--header=User-Agent: Mozilla/5.0",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            "-c", "-x", "16", "-s", "16", "-k", "1M",
+            "-d", os.path.dirname(target_path),
+            "-o", filename,
+            url
         ]
         try:
             subprocess.run(cmd, check=True)
             print(f"Downloaded {filename} successfully!")
             return
         except Exception as e:
-            print(f"aria2c failed, falling back to Python download: {e}")
+            print(f"aria2c error ({e}), falling back to Python download...")
 
     try:
         from torch.hub import download_url_to_file
@@ -167,3 +175,8 @@ def link_drive_to_fooocus(drive_root: str = DEFAULT_DRIVE_ROOT, fooocus_root: st
                 print(f"Linked: {fooocus_path} -> {drive_path}")
             except Exception as e:
                 pass
+
+
+if __name__ == "__main__":
+    drive_dir = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_DRIVE_ROOT
+    download_models_to_drive(drive_root=drive_dir)
