@@ -47,6 +47,7 @@ class CPUState(Enum):
     GPU = 0
     CPU = 1
     MPS = 2
+    TPU = 3
 
 # Determine VRAM State
 vram_state = VRAMState.NORMAL_VRAM
@@ -78,6 +79,11 @@ def get_supported_float8_types():
     except:
         pass
     return float8_types
+
+lowvram_available = True
+xpu_available = False
+tpu_available = False
+xla_device = None
 
 FLOAT8_TYPES = get_supported_float8_types()
 
@@ -146,7 +152,23 @@ try:
 except:
     ixuca_available = False
 
-if args.cpu:
+# TPU / XLA detection (e.g. Google Colab TPU v5e / v2 / v3)
+try:
+    import torch_xla.core.xla_model as xm
+    xla_device = xm.xla_device()
+    tpu_available = True
+    cpu_state = CPUState.TPU
+    print(f"TPU detected: {xla_device}")
+except:
+    pass
+
+if not torch.cuda.is_available() and cpu_state == CPUState.GPU and not xpu_available and not tpu_available and not directml_enabled:
+    cpu_state = CPUState.CPU
+
+if getattr(args, 'cpu', False) or getattr(args, 'always_cpu', False):
+    if getattr(args, 'always_cpu', 0) and args.always_cpu > 0:
+        torch.set_num_threads(args.always_cpu)
+        print(f"Running on {torch.get_num_threads()} CPU threads")
     cpu_state = CPUState.CPU
 
 def is_intel_xpu():
@@ -178,9 +200,16 @@ def is_ixuca():
 def get_torch_device():
     global directml_enabled
     global cpu_state
+    global tpu_available
+    global xla_device
     if directml_enabled:
         global directml_device
         return directml_device
+    if cpu_state == CPUState.TPU or tpu_available:
+        if xla_device is not None:
+            return xla_device
+        import torch_xla.core.xla_model as xm
+        return xm.xla_device()
     if cpu_state == CPUState.MPS:
         return torch.device("mps")
     if cpu_state == CPUState.CPU:
@@ -192,8 +221,10 @@ def get_torch_device():
             return torch.device("npu", torch.npu.current_device())
         elif is_mlu():
             return torch.device("mlu", torch.mlu.current_device())
-        else:
+        elif torch.cuda.is_available():
             return torch.device(torch.cuda.current_device())
+        else:
+            return torch.device("cpu")
 
 def get_total_memory(dev=None, torch_total_too=False):
     global directml_enabled
@@ -202,6 +233,10 @@ def get_total_memory(dev=None, torch_total_too=False):
 
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_total = psutil.virtual_memory().total
+        mem_total_torch = mem_total
+    elif hasattr(dev, 'type') and dev.type == 'xla':
+        # TPU v5e / standard TPU (16GB HBM per chip)
+        mem_total = 16 * 1024 * 1024 * 1024
         mem_total_torch = mem_total
     else:
         if directml_enabled:
@@ -225,12 +260,15 @@ def get_total_memory(dev=None, torch_total_too=False):
             _, mem_total_mlu = torch.mlu.mem_get_info(dev)
             mem_total_torch = mem_reserved
             mem_total = mem_total_mlu
-        else:
+        elif torch.cuda.is_available():
             stats = torch.cuda.memory_stats(dev)
             mem_reserved = stats['reserved_bytes.all.current']
             _, mem_total_cuda = torch.cuda.mem_get_info(dev)
             mem_total_torch = mem_reserved
             mem_total = mem_total_cuda
+        else:
+            mem_total = psutil.virtual_memory().total
+            mem_total_torch = mem_total
 
     if torch_total_too:
         return (mem_total, mem_total_torch)
@@ -443,7 +481,7 @@ if DISABLE_SMART_MEMORY:
 
 def get_torch_device_name(device):
     if hasattr(device, 'type'):
-        if device.type == "cuda":
+        if device.type == "cuda" and torch.cuda.is_available():
             try:
                 allocator_backend = torch.cuda.get_allocator_backend()
             except:
@@ -451,6 +489,8 @@ def get_torch_device_name(device):
             return "{} {} : {}".format(device, torch.cuda.get_device_name(device), allocator_backend)
         elif device.type == "xpu":
             return "{} {}".format(device, torch.xpu.get_device_name(device))
+        elif device.type == "xla":
+            return "TPU (Google Cloud XLA)"
         else:
             return "{}".format(device.type)
     elif is_intel_xpu():
@@ -459,8 +499,10 @@ def get_torch_device_name(device):
         return "{} {}".format(device, torch.npu.get_device_name(device))
     elif is_mlu():
         return "{} {}".format(device, torch.mlu.get_device_name(device))
-    else:
+    elif torch.cuda.is_available():
         return "CUDA {}: {}".format(device, torch.cuda.get_device_name(device))
+    else:
+        return "CPU"
 
 try:
     logging.info("Device: {}".format(get_torch_device_name(get_torch_device())))
@@ -1455,6 +1497,9 @@ def get_free_memory(dev=None, torch_free_too=False):
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_free_total = psutil.virtual_memory().available
         mem_free_torch = mem_free_total
+    elif hasattr(dev, 'type') and dev.type == 'xla':
+        mem_free_total = 16 * 1024 * 1024 * 1024
+        mem_free_torch = mem_free_total
     else:
         if directml_enabled:
             mem_free_total = 1024 * 1024 * 1024 #TODO
@@ -1480,13 +1525,16 @@ def get_free_memory(dev=None, torch_free_too=False):
             mem_free_mlu, _ = torch.mlu.mem_get_info(dev)
             mem_free_torch = mem_reserved - mem_active
             mem_free_total = mem_free_mlu + mem_free_torch
-        else:
+        elif torch.cuda.is_available():
             stats = torch.cuda.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
             mem_reserved = stats['reserved_bytes.all.current']
             mem_free_cuda, _ = torch.cuda.mem_get_info(dev)
             mem_free_torch = mem_reserved - mem_active
             mem_free_total = mem_free_cuda + mem_free_torch
+        else:
+            mem_free_total = psutil.virtual_memory().available
+            mem_free_torch = mem_free_total
 
     if torch_free_too:
         return (mem_free_total, mem_free_torch)
@@ -1500,6 +1548,10 @@ def cpu_mode():
 def mps_mode():
     global cpu_state
     return cpu_state == CPUState.MPS
+
+def tpu_mode():
+    global cpu_state
+    return cpu_state == CPUState.TPU
 
 def is_device_type(device, type):
     if hasattr(device, 'type'):
@@ -1519,6 +1571,9 @@ def is_device_xpu(device):
 def is_device_cuda(device):
     return is_device_type(device, 'cuda')
 
+def is_device_tpu(device):
+    return is_device_type(device, 'xla')
+
 def is_directml_enabled():
     global directml_enabled
     if directml_enabled:
@@ -1527,9 +1582,17 @@ def is_directml_enabled():
     return False
 
 def should_use_fp16(device=None, model_params=0, prioritize_performance=True, manual_cast=False):
+    global directml_enabled
+    global cpu_state
+
     if device is not None:
         if is_device_cpu(device):
             return False
+        if is_device_tpu(device):
+            return True
+
+    if cpu_state == CPUState.TPU:
+        return True
 
     if args.force_fp16:
         return True
@@ -1561,40 +1624,60 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
     if is_ixuca():
         return True
 
-    if torch.version.hip:
+    if hasattr(torch.version, 'hip') and torch.version.hip:
         return True
 
-    props = torch.cuda.get_device_properties(device)
-    if props.major >= 8:
-        return True
-
-    if props.major < 6:
-        return False
-
-    #FP16 is confirmed working on a 1080 (GP104) and on latest pytorch actually seems faster than fp32
-    nvidia_10_series = ["1080", "1070", "titan x", "p3000", "p3200", "p4000", "p4200", "p5000", "p5200", "p6000", "1060", "1050", "p40", "p100", "p6", "p4"]
-    for x in nvidia_10_series:
-        if x in props.name.lower():
-            if WINDOWS or manual_cast:
-                return True
-            else:
-                return False #weird linux behavior where fp32 is faster
-
-    if manual_cast:
-        free_model_memory = maximum_vram_for_weights(device)
-        if (not prioritize_performance) or model_params * 4 > free_model_memory:
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(device)
+        if props.major >= 8:
             return True
 
-    if props.major < 7:
-        return False
-
-    #FP16 is just broken on these cards
-    nvidia_16_series = ["1660", "1650", "1630", "T500", "T550", "T600", "MX550", "MX450", "CMP 30HX", "T2000", "T1000", "T1200"]
-    for x in nvidia_16_series:
-        if x in props.name:
+        if props.major < 6:
             return False
 
-    return True
+        #FP16 is confirmed working on a 1080 (GP104) and on latest pytorch actually seems faster than fp32
+        nvidia_10_series = ["1080", "1070", "titan x", "p3000", "p3200", "p4000", "p4200", "p5000", "p5200", "p6000", "1060", "1050", "p40", "p100", "p6", "p4"]
+        for x in nvidia_10_series:
+            if x in props.name.lower():
+                if WINDOWS or manual_cast:
+                    return True
+                else:
+                    return False #weird linux behavior where fp32 is faster
+
+        if manual_cast:
+            free_model_memory = maximum_vram_for_weights(device)
+            if (not prioritize_performance) or model_params * 4 > free_model_memory:
+                return True
+
+        if torch.cuda.is_bf16_supported():
+            return True
+
+        props = torch.cuda.get_device_properties("cuda")
+        if props.major < 6:
+            return False
+
+        fp16_works = False
+        nvidia_10_series = ["1080", "1070", "titan x", "p3000", "p3200", "p4000", "p4200", "p5000", "p5200", "p6000", "1060", "1050"]
+        for x in nvidia_10_series:
+            if x in props.name.lower():
+                fp16_works = True
+
+        if fp16_works:
+            free_model_memory = (get_free_memory() * 0.9 - minimum_inference_memory())
+            if (not prioritize_performance) or model_params * 4 > free_model_memory:
+                return True
+
+        if props.major < 7:
+            return False
+
+        nvidia_16_series = ["1660", "1650", "1630", "T500", "T550", "T600", "MX550", "MX450", "CMP 30HX", "T2000", "T1000", "T1200"]
+        for x in nvidia_16_series:
+            if x in props.name:
+                return False
+
+        return True
+
+    return False
 
 def should_use_bf16(device=None, model_params=0, prioritize_performance=True, manual_cast=False):
     if device is not None:
@@ -1715,7 +1798,13 @@ def synchronize():
 
 def soft_empty_cache(force=False):
     global cpu_state
-    if cpu_state == CPUState.MPS:
+    if cpu_state == CPUState.TPU:
+        try:
+            import torch_xla.core.xla_model as xm
+            xm.mark_step()
+        except:
+            pass
+    elif cpu_state == CPUState.MPS:
         torch.mps.empty_cache()
     elif is_intel_xpu():
         torch.xpu.empty_cache()
